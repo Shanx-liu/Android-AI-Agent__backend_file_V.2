@@ -12,6 +12,5 @@
  
  **可以配合以下影片：https://youtu.be/1w5cCXlh7JQ?si=cLlQAQvnrdHyS_wv**
  
-_**有不懂的再問我**_
 
 ---

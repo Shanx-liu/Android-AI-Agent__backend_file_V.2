@@ -1,6 +1,7 @@
 #Python編譯快取
 __pycache__/
 .env
+.venv/
 .vscode/
 *.docx
 ~$*.docx
