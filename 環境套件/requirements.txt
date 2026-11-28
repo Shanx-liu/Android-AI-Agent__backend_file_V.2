@@ -1,4 +1,5 @@
-﻿annotated-doc==0.0.4
+﻿#python==3.12.10
+annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.12.1
 asttokens==3.0.1

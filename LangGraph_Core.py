@@ -21,7 +21,7 @@ init(autoreset=True)   #終端機字體顏色設定
 load_dotenv()
 
 llm = init_chat_model(      #初始化模型
-    "gpt-5.4-mini",
+    "gpt-6.1-terra",
     openai_api_key=os.getenv("OPENAI_API_KEY"),     #設定API_KEY
     max_retries=5
 )
@@ -658,16 +658,9 @@ async def notify_user(state: State):
     messages: str
     # 組成通知訊息
     if current_action.input_text == None:    #不為輸入操作時不帶入 input_text 欄位
-        messages = f"""
-                    要執行的動作名稱：{current_step_name}
-                    操作類型：{current_action.action_type}
-                    """
+        messages = f"""\n\n要執行的動作名稱：{current_step_name}\n操作類型：{current_action.action_type}\n"""
     else:
-        messages = f"""
-                    要執行的動作名稱：{current_step_name}
-                    操作類型：{current_action.action_type}
-                    輸入內容：{current_action.input_text}
-                    """
+        messages = f"""\n\n要執行的動作名稱：{current_step_name}\n操作類型：{current_action.action_type}\n輸入內容：{current_action.input_text}\n"""
     
     # 傳送通知給APP端（含截圖與訊息）
     await manager.send_action_check(messages, sensitive_reason)
@@ -897,7 +890,8 @@ async def teardown_process(state: State):
             error_reason += f"第{i}次失敗原因：{message}\n"
 
     await manager.send_end_messages(task_result, task_process, error_reason)
-    print(Fore.RED + Style.BRIGHT + "   **已將任務結果、執行步數、失敗原因(若失敗)，傳給APP")
+    print(Fore.RED + Style.BRIGHT + f"  **任務結果：{task_result}**")
+    print(Fore.RED + Style.BRIGHT + f"   **已將任務結果、執行步數、失敗原因(若失敗)，傳給APP")
 
     final_updates = {
         "current_ui_tree": None,
