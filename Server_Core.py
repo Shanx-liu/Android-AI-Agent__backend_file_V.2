@@ -1,5 +1,6 @@
 import asyncio, uvicorn
 from fastapi import WebSocket, FastAPI
+from starlette.websockets import WebSocketState
 from Connection_Manager import manager
 import colorama
 
@@ -50,8 +51,8 @@ async def websocket_endpoint(websocket: WebSocket):
         except Exception as e:
             print(colorama.Fore.RED + f"連線已中斷: {e}")
         finally:
-            # 確保最後一定會關閉 WebSocket
-            await websocket.close()
+            if websocket.client_state != WebSocketState.DISCONNECTED:
+                await websocket.close()
             print(colorama.Fore.RED + "WebSocket 已斷開")
 
 

@@ -967,7 +967,12 @@ graph_builder.add_conditional_edges(
     lambda state: state.get("needs_replan"),
     {True: "replan_step_name", False: "is_sensitive_action"}
 )
-graph_builder.add_edge("replan_step_name", "generate_action_commands")   #計畫改完，畫面沒變，不必重新截圖
+graph_builder.add_conditional_edges(
+    "replan_step_name",
+    lambda state: "unfinished" if state.get("current_step_id") else "finish",
+    {"unfinished": "generate_action_commands",
+     "finish": "teardown_process"}
+)
 graph_builder.add_conditional_edges(
     "is_sensitive_action",
     lambda state: state.get("is_sensitive"),
