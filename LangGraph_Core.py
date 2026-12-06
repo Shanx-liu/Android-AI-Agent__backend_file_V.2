@@ -26,6 +26,18 @@ llm = init_chat_model(      #初始化模型
     max_retries=5
 )
 
+def merge_memory(old: dict | None, new: dict | None) -> dict:
+    """task_memory 的 reducer：新資料用 key 合併進舊資料（同 key 覆蓋），
+    value 為空字串時視為刪除該筆。這樣每個節點只要回傳「這次新增/修改的部分」即可，
+    不會因為某個節點沒回傳 task_memory 就把整份記憶洗掉。"""
+    merged = dict(old or {})
+    for k, v in (new or {}).items():
+        if v is None or str(v).strip() == "":
+            merged.pop(k, None)
+        else:
+            merged[k] = v
+    return merged
+
 class State(TypedDict):
     """狀態表，狀態機核心記憶體"""
     user_command: str | None                 # 使用者原始指令
@@ -52,8 +64,11 @@ class State(TypedDict):
     replan_reason: str | None                # 對應原因
     before_screenshot_base64: str | None     # 每步驟執行前的螢幕畫面
     after_screenshot_base64: str | None      # 執行後的螢幕畫面
+    observe_only: bool | None                # 該步驟只需讀取畫面資訊、不需對手機操作時為 True
+    task_memory: Annotated[dict, merge_memory]   # 任務記憶：LLM 執行途中讀到、之後步驟要用或要回報給使用者的資訊（整個任務期間保留，不會被清空）
     #上面為主執行流程所需
     task_result: str | None                  # 任務結果
+    final_answer: str | None                 # 任務結束時顯示給使用者看的結果資訊
     error_reason: list[str]                  # 每次失敗原因，最多三筆
     next_round_hint: str | None              # 分析失敗後給下一輪生成操作指令的提示
     execution_log: Annotated[list, operator.add]   # 每個節點執行完 append 一筆紀錄；沒宣告 reducer 的話這欄位不會被正確收集（ENABLE_EXECUTION_LOG=False 時永遠是空list，見 logging_utils.py）
@@ -137,6 +152,57 @@ def build_coverage_note(ui_tree_meta: dict | None) -> str:
         自行估算 bounds 座標並填入 command.bounds，不要因為 UI Tree 找不到節點
         就判定 needs_replan=True。
         """
+
+#將 task_memory 轉成給 LLM 看的文字
+def build_memory_note(task_memory: dict | None) -> str:
+    """把任務記憶整理成 prompt 用的文字區塊。
+    任務記憶是跨步驟保留的資訊（例如在 Messenger 讀到的聚餐時間地點），
+    切換到其他 APP 之後畫面上已經看不到，LLM 只能從這裡取得。"""
+    if not task_memory:
+        return "【任務記憶】目前沒有記錄任何資訊。"
+    lines = "\n".join(f"- {k}：{v}" for k, v in task_memory.items())
+    return f"""【任務記憶】（先前步驟讀取到的資訊，畫面上可能已經看不到，需要時請直接使用這裡的內容）
+{lines}"""
+
+def memory_items_to_dict(items) -> dict:
+    """把 LLM 回傳的 list[MemoryItem] 轉成 dict，給 task_memory 的 reducer 合併"""
+    result: dict = {}
+    for item in items or []:
+        key = (item.key or "").strip()
+        if key:
+            result[key] = (item.value or "").strip()
+    return result
+
+def print_memory_updates(updates: dict):
+    if updates:
+        print(Fore.MAGENTA + Style.BRIGHT + f"   **寫入任務記憶：{updates}")
+
+#解析 APP 回傳的 ui_screen_data 裡的 ui_tree
+def parse_ui_tree_payload(raw) -> tuple[dict, dict]:
+    """APP 回傳 {screenWidth, screenHeight, coverageRatio, uncoveredRegions, root}，
+    拆成 (Tree 本體, meta)。
+    APP 端在畫面切換中（rootInActiveWindow 為 null）可能回傳 null、空物件，
+    甚至整個 ui_tree 欄位不存在，這裡一律容錯成空 dict，讓 LLM 改依截圖判斷，
+    不要讓整個 Agent 因為 KeyError 掛掉。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            print(Fore.CYAN + Style.BRIGHT + "   **警告：ui_tree 是無法解析的字串，視為空 Tree")
+            raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    if not raw:
+        print(Fore.CYAN + Style.BRIGHT + "   **警告：未收到 UI Tree（可能畫面正在切換），改以截圖為主要判斷依據")
+
+    ui_tree: dict = raw.get("root") or {}
+    ui_tree_meta: dict = {
+        "screenWidth": raw.get("screenWidth"),
+        "screenHeight": raw.get("screenHeight"),
+        "coverageRatio": raw.get("coverageRatio"),
+        "uncoveredRegions": raw.get("uncoveredRegions") or [],
+    }
+    return ui_tree, ui_tree_meta
 
 #-------------------------以下為所有節點之函式-------------------------
 
@@ -299,6 +365,11 @@ async def llm_analyze_command(state: State):
                         注意：
                         - 每個步驟要具體
                         - 要包含參數相關操作（例如甜度、冰量）
+                        - 若任務需要「先讀取資訊、之後再使用」（例如讀聊天訊息後加到日曆），
+                          讀取的步驟請寫成「讀取並記住聚餐的日期、時間、地點」這種明確的讀取步驟，
+                          系統會把讀到的資訊存進任務記憶，後面的步驟可以直接使用
+                        - 若使用者是要「查詢」某個資訊（例如查看 Android 版本），
+                          最後一步請寫成「讀取並記錄 Android 版本」，讓結果可以回報給使用者
                         - 不要輸出多餘說明
                         """
         },
@@ -345,24 +416,9 @@ async def capture_ui_tree(state: State):
     user_response: dict = await manager.wait_for_user('ui_screen_data')   
     print(Fore.RED + Style.BRIGHT + "   **接收到 UI Tree")
 
-    ui_tree_result = user_response["ui_tree"]
-
-    if isinstance(ui_tree_result, str):
-        try:
-            ui_tree_result = json.loads(ui_tree_result)
-        except json.JSONDecodeError:
-            print(Fore.CYAN + Style.BRIGHT + "   **警告：ui_tree 是無法解析的字串，視為空 Tree")
-            ui_tree_result = {}
-    # App 端現在回傳 {screenWidth, screenHeight, coverageRatio, uncoveredRegions, root}，
-    # 樹狀結構本體在 root 底下，這裡拆開存，current_ui_tree 維持只放 Tree 本體，
-    # 不動到下游所有 json.dumps(ui_tree) 的地方
-    ui_tree: dict | None = ui_tree_result.get("root")
-    ui_tree_meta: dict = {
-        "screenWidth": ui_tree_result.get("screenWidth"),
-        "screenHeight": ui_tree_result.get("screenHeight"),
-        "coverageRatio": ui_tree_result.get("coverageRatio"),
-        "uncoveredRegions": ui_tree_result.get("uncoveredRegions") or [],
-    }
+    # App 端回傳 {screenWidth, screenHeight, coverageRatio, uncoveredRegions, root}，
+    # 樹狀結構本體在 root 底下，這裡拆開存，current_ui_tree 維持只放 Tree 本體
+    ui_tree, ui_tree_meta = parse_ui_tree_payload(user_response.get("ui_tree"))
     before_screenshot_base64: str | None = user_response.get("screen_shot")   #操作前的螢幕截圖(base64)
     print(Fore.RED + Style.BRIGHT +
           f"    **接收到操作前截圖，長度：{len(before_screenshot_base64) if before_screenshot_base64 else 0}")
@@ -389,6 +445,7 @@ async def generate_action_commands(state: State):
     params: dict = state.get("clarified_params") or {}
     before_screenshot_base64 = state.get("before_screenshot_base64")
     coverage_note = build_coverage_note(ui_tree_meta)
+    memory_note = build_memory_note(state.get("task_memory"))
     
     action_command_llm = llm.with_structured_output(FormatOutput_action_command)
 
@@ -433,8 +490,20 @@ async def generate_action_commands(state: State):
             - command 欄位仍需給一個形式完整的值（可以是目前最接近的猜測），
               但重點在 needs_replan 與 replan_reason
 
-            以上兩種情況只會符合一種，不會同時成立。若步驟可以正常執行，
-            not_current_step 與 needs_replan 皆填 False。
+            **情況三：目前步驟只是讀取／確認資訊**
+            - 例如：「讀取並記住聚餐的日期、時間、地點」、「確認活動資訊與訊息一致」、「讀取 Android 版本」
+            - 若需要的資訊已經完整顯示在目前畫面上，不需要點擊任何東西，
+              請將 observe_only 填 True，並把讀到的資訊寫進 memory_updates
+            - 不要為了「查看」而去點擊訊息泡泡或文字，那可能觸發其他功能
+
+            以上三種情況只會符合一種，不會同時成立。若步驟可以正常執行，
+            not_current_step、needs_replan、observe_only 皆填 False。
+
+            任務記憶使用原則：
+            - 【任務記憶】裡是先前步驟讀到的資訊（例如在其他 APP 讀到的日期、時間、地點），
+              切換 APP 後畫面上已經看不到，需要輸入或設定這些資訊時，請直接使用任務記憶的內容，
+              不要因為「目前畫面上沒有這些資訊」就判定 needs_replan=True
+            - 目前畫面上若出現之後步驟會用到、或使用者想知道的資訊，請寫進 memory_updates
 
             目標節點識別規則（依序判斷）：
             1. resource_id 有值且在當前畫面唯一 → 填 resource_id
@@ -463,6 +532,7 @@ async def generate_action_commands(state: State):
                         補全參數：{params}
                         目前要執行的步驟：{step_name}
                         計畫中尚未完成的其他步驟：{remaining_steps}
+                        {memory_note}
                         {failure_content}
                         {coverage_note}
                         當前 UI Tree (JSON)：
@@ -473,7 +543,17 @@ async def generate_action_commands(state: State):
         ])
     ]
     response = action_command_llm.invoke(messages)
-    print(Fore.RED + Style.BRIGHT + f"**已生成操作指令：{response.command}")
+    memory_updates = memory_items_to_dict(response.memory_updates)
+    print_memory_updates(memory_updates)
+
+    #只讀取資訊的步驟：不送任何操作給手機，直接視為完成
+    #（需排除跟 needs_replan / not_current_step 同時成立的矛盾輸出）
+    observe_only = bool(response.observe_only) and not response.needs_replan and not response.not_current_step
+
+    if observe_only:
+        print(Fore.RED + Style.BRIGHT + f"**此步驟僅讀取畫面資訊，不對手機送出操作")
+    else:
+        print(Fore.RED + Style.BRIGHT + f"**已生成操作指令：{response.command}")
     if response.needs_replan:
         print(Fore.YELLOW + Style.BRIGHT + f"   **此步驟需要重新規劃，原因：{response.replan_reason}")
 
@@ -481,7 +561,9 @@ async def generate_action_commands(state: State):
            "not_current_step": response.not_current_step,
            "exception_step_name": response.exception_step_name,
            "needs_replan": response.needs_replan,
-           "replan_reason": response.replan_reason}
+           "replan_reason": response.replan_reason,
+           "observe_only": observe_only,
+           "task_memory": memory_updates}
     
 #重新規劃步驟描述節點
 @logged_node("重新規劃步驟描述")
@@ -498,6 +580,7 @@ async def replan_step_name(state: State):
     clarified_params = state.get("clarified_params") or {}
     ui_tree = state.get("current_ui_tree")    #一定要給實際畫面，否則只能盲寫、寫出模糊的條件句
     before_screenshot_base64 = state.get("before_screenshot_base64")   #同一畫面的截圖，輔助判斷用
+    memory_note = build_memory_note(state.get("task_memory"))
     
     print(Fore.RED + Style.BRIGHT + f"  **須重規劃的步驟 {target_step}")
 
@@ -534,6 +617,8 @@ async def replan_step_name(state: State):
                          不用預先規劃畫面切換後的步驟——那是之後每一輪重新讀取 UI Tree 後才需要決定的事
                        - 如果目前的 UI Tree 顯示的其實是更早的中間頁面（例如還在選單、還沒進到表單），
                          new_step_name 就只描述「這一頁該點的下一個東西」就好，不用一次規劃到最終目標
+                       - 【任務記憶】裡是先前步驟讀到的資訊，需要用到時請直接寫進 new_step_name，
+                         例如「將開始日期設定為 12/15」，不要因為目前畫面上看不到這些資訊就跳過或取消設定
                        """),
         HumanMessage(content=[
             {
@@ -544,6 +629,7 @@ async def replan_step_name(state: State):
                         補全的參數：{clarified_params}
                         需重新規畫的原因：{replan_reason}
                         plan的其餘內容：{plan}
+                        {memory_note}
 
                         目前畫面實際的 UI Tree（請以此為準，判斷現在畫面上實際有什麼）：
                         {json.dumps(ui_tree, ensure_ascii=False, indent=2)}
@@ -698,7 +784,8 @@ async def screenshot_for_result(state: State):
     print(Fore.RED + Style.BRIGHT + "   **收到操作後之 UI Tree")
 
     ui_tree: dict = state["current_ui_tree"]            #操作前的 UI Tree
-    last_ui_tree: dict = system_response["ui_tree"]     #操作後回傳的UI Tree
+    #操作後回傳的UI Tree；畫面切換中可能沒有 ui_tree 欄位，用 .get + 容錯解析，不要直接 [] 取值
+    last_ui_tree, _ = parse_ui_tree_payload(system_response.get("ui_tree"))
     current_action: Action = state["current_action"]
     current_step_name = get_current_step_name(state)
     before_screenshot_base64 = state.get("before_screenshot_base64")   #操作前的截圖(已存於state)
@@ -725,13 +812,18 @@ async def screenshot_for_result(state: State):
 
             成功則輸出: True
             失敗則輸出: False
+
+            另外，若操作後的畫面出現之後步驟會用到、或使用者想知道的資訊
+            （例如 Android 版本、訊息裡的日期時間地點），請寫進 memory_updates。
             """),
         HumanMessage(content=[
             {
                 "type": "text",
                 "text": f"""
+                        使用者原始需求：{state["user_command"]}
                         剛剛執行的步驟名稱：{current_step_name}
                         執行的操作指令：{current_action}
+                        {build_memory_note(state.get("task_memory"))}
                         執行前的 UI Tree：{ui_tree}
                         執行後的 UI Tree：{last_ui_tree}
                         """
@@ -744,10 +836,13 @@ async def screenshot_for_result(state: State):
     ]
     result = check_llm.invoke(messages)
     print(Fore.CYAN + Style.BRIGHT + f"  **當前步驟執行結果：{result.is_success}")
+    memory_updates = memory_items_to_dict(result.memory_updates)
+    print_memory_updates(memory_updates)
 
     return{"is_success": result.is_success,
            "last_ui_tree": last_ui_tree,
-           "after_screenshot_base64": after_screenshot_base64}
+           "after_screenshot_base64": after_screenshot_base64,
+           "task_memory": memory_updates}
     
 #分析失敗原因、提供解決方法
 @logged_node("分析失敗原因、提供解決方法")
@@ -847,6 +942,7 @@ async def update_state_and_next_action(state: State):
            "exception_step_name": None,
            "needs_replan": None,
            "replan_reason": None,
+           "observe_only": None,
            "current_step_id": next_step_id,
            "retry_count": 0,    #換下一個步驟了，重試次數歸零，不要沿用上一步殘留的次數
            "before_screenshot_base64": None,
@@ -877,21 +973,55 @@ async def teardown_process(state: State):
         task_result = "任務失敗"
 
     #過程摘要
+    #失敗次數改用整個任務累積的 error_reason 筆數；
+    #retry_count 每換一個步驟就歸零，用它只會拿到「最後一步」的失敗次數
     task_process: str = f"""
         任務總步數：{len(plan)}
         成功執行的步數：{done_count}
-        失敗的次數：{state['retry_count']}
+        失敗的次數：{len(error_messages)}
         """
 
     #失敗原因
     error_reason: str = ""
-    if state["retry_count"] > 0:        #若有失敗過則載入失敗原因
-        for i, message in enumerate(error_messages, start=1):
-            error_reason += f"第{i}次失敗原因：{message}\n"
+    for i, message in enumerate(error_messages, start=1):
+        error_reason += f"第{i}次失敗原因：{message}\n"
 
-    await manager.send_end_messages(task_result, task_process, error_reason)
+    #結果資訊：根據任務記憶產生要給使用者看的文字（例如查到的 Android 版本、新增的行程內容）
+    final_answer: str = ""
+    task_memory: dict = state.get("task_memory") or {}
+    if state.get("user_confirm_start"):      #使用者一開始就取消的話不用產生
+        try:
+            answer_llm = llm.with_structured_output(FormatOutput_final_answer)
+            plan_summary = "\n".join(f"- [{s['status']}] {s['step_name']}" for s in plan)
+            answer = answer_llm.invoke([
+                {
+                    "role": "system",
+                    "content": """你是 Android 行動助理，任務剛執行結束。
+                                請根據使用者的原始需求、任務結果、步驟清單與任務記憶，
+                                寫一段要顯示在 APP 結束畫面上給使用者看的結果說明。"""
+                },
+                {
+                    "role": "user",
+                    "content": f"""
+                                使用者原始需求：{state.get('user_command')}
+                                任務結果：{task_result}
+                                步驟清單：
+                                {plan_summary}
+                                {build_memory_note(task_memory)}
+                                """
+                }
+            ])
+            final_answer = (answer.final_answer or "").strip()
+        except Exception as e:      #產生失敗也不能影響結束訊息的傳送
+            print(Fore.CYAN + Style.BRIGHT + f"   **產生結果資訊失敗：{e}")
+            #退而求其次，直接把任務記憶列出來
+            final_answer = "\n".join(f"{k}：{v}" for k, v in task_memory.items())
+    print(Fore.RED + Style.BRIGHT + f"   **任務記憶：{task_memory}")
+    print(Fore.RED + Style.BRIGHT + f"   **結果資訊：{final_answer or '(無)'}")
+
+    await manager.send_end_messages(task_result, task_process, error_reason, final_answer)
     print(Fore.RED + Style.BRIGHT + f"  **任務結果：{task_result}**")
-    print(Fore.RED + Style.BRIGHT + f"   **已將任務結果、執行步數、失敗原因(若失敗)，傳給APP")
+    print(Fore.RED + Style.BRIGHT + f"   **已將任務結果、執行步數、失敗原因(若失敗)、結果資訊，傳給APP")
 
     final_updates = {
         "current_ui_tree": None,
@@ -906,7 +1036,9 @@ async def teardown_process(state: State):
         "exception_step_name": None,
         "needs_replan": None,
         "replan_reason": None,
+        "observe_only": None,
         "task_result": task_result,
+        "final_answer": final_answer,
         "before_screenshot_base64": None,
         "after_screenshot_base64": None,
     }
@@ -964,8 +1096,14 @@ graph_builder.add_conditional_edges(
 graph_builder.add_edge("capture_ui_tree", "generate_action_commands")
 graph_builder.add_conditional_edges(
     "generate_action_commands",
-    lambda state: state.get("needs_replan"),
-    {True: "replan_step_name", False: "is_sensitive_action"}
+    lambda state: (
+        "replan" if state.get("needs_replan")
+        else "observe" if state.get("observe_only")     #只讀取資訊，不送操作給手機，直接算完成
+        else "act"
+    ),
+    {"replan": "replan_step_name",
+     "observe": "task_is_completed",
+     "act": "is_sensitive_action"}
 )
 graph_builder.add_conditional_edges(
     "replan_step_name",
@@ -1044,7 +1182,10 @@ async def run_agent(manager: ConnectionManager):
         "exception_step_name": None,
         "needs_replan": None,
         "replan_reason": None,
+        "observe_only": None,
+        "task_memory": {},
         "task_result": None,
+        "final_answer": None,
         "error_reason": [],
         "next_round_hint": None,
         "execution_log": []

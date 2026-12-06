@@ -41,6 +41,7 @@ class TaskEndMessages(BaseModel):
     task_result: str
     task_process: str    
     error_reason: str
+    final_answer: str = ""   #任務結束後要顯示給使用者看的結果資訊（例如查到的 Android 版本、新增的行程內容）
     sent_time: str
 
 class UserCancelMessages(BaseModel):

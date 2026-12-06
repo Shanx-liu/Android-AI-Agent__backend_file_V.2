@@ -81,8 +81,8 @@ class ConnectionManager:     #全域的狀態共享中心，為"邏輯層"與"�
             json_data.model_dump(mode='json')
         )
 
-    async def send_end_messages(self, task_result: str, task_process: str, error_reason: str):
-        """將任務結果、執行/失敗步數、失敗原因傳給APP"""
+    async def send_end_messages(self, task_result: str, task_process: str, error_reason: str, final_answer: str = ""):
+        """將任務結果、執行/失敗步數、失敗原因、結果資訊傳給APP"""
         if self.websocket is None:
             raise RuntimeError("WebSocket 尚未連線")
         
@@ -91,6 +91,7 @@ class ConnectionManager:     #全域的狀態共享中心，為"邏輯層"與"�
             task_result = task_result,
             task_process = task_process,
             error_reason = error_reason,
+            final_answer = final_answer,
             sent_time = now_timestamp()
         )
         await self.websocket.send_json(

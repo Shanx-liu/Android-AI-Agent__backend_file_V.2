@@ -2,6 +2,29 @@
 from pydantic import BaseModel, Field
 from Action import PlanStep, Action
 
+#任務記憶的單筆資料（用 list[MemoryItem] 而不是 dict，因為 OpenAI 結構化輸出不支援任意 key 的 dict）
+class MemoryItem(BaseModel):
+    """LLM 在執行途中記下的一筆資訊"""
+    key: str = Field(
+        ...,
+        description="資訊名稱，簡短明確，例如「聚餐日期」「聚餐時間」「聚餐地點」「Android版本」"
+    )
+    value: str = Field(
+        ...,
+        description="資訊內容，照畫面上讀到的原文填寫，不要自行改寫或推測，例如「12/15」「18:00」「台北鼎泰豐101店」"
+    )
+
+MEMORY_UPDATES_DESCRIPTION = """任務記憶更新。
+                    如果畫面上出現「之後的步驟會用到」或「使用者想知道」的資訊，請記錄下來，
+                    例如：從聊天訊息讀到的日期、時間、地點；在設定頁讀到的 Android 版本；
+                    查詢到的價格、訂單編號等。
+                    規則：
+                    - 只記錄畫面上實際看得到的內容，不要推測或編造
+                    - 已在【任務記憶】裡且內容相同的資訊不用重複寫
+                    - 要修正舊資訊時，沿用相同的 key 填入新的 value
+                    - 沒有需要記錄的資訊時回傳空 list []
+                    """
+
 #以下為讓LLM根據格式輸出的    結構化輸出類別
 class FormatOutput_check_requirements(BaseModel):
     """詢問使用者需求具體細節的類別"""
@@ -125,6 +148,19 @@ class FormatOutput_action_command(BaseModel):
                     供後續重新規劃步驟時參考；
                     若 needs_replan 為 False，此欄位留空字串即可"""
     )
+    observe_only: bool = Field(
+        ...,
+        description="""若目前步驟只是「查看／讀取／確認」畫面上的資訊（例如「查看聚餐訊息內容」、
+                    「確認活動資訊與訊息一致」、「讀取 Android 版本」），
+                    而且需要的資訊已經完整顯示在目前畫面上，不需要點擊或輸入任何東西，
+                    請填 True，並把讀到的資訊寫進 memory_updates，這一步就不會對手機送出任何操作。
+                    只要還需要點擊、輸入、捲動才能看到資訊，就填 False。
+                    needs_replan 或 not_current_step 為 True 時，此欄位必須填 False。"""
+    )
+    memory_updates: list[MemoryItem] = Field(
+        ...,
+        description=MEMORY_UPDATES_DESCRIPTION
+    )
 class FormatOutput_sensitive_check(BaseModel):
     """判斷是否為敏感操作"""
     is_sensitive: bool = Field(
@@ -147,6 +183,13 @@ class FormatOutput_chack_action_success(BaseModel):
                     若同時提供了操作前、操作後的螢幕截圖，可用來輔助比對畫面是否真的
                     照預期改變（例如彈窗是否消失、頁面是否切換、輸入框是否真的出現文字），
                     兩者衝突時以 UI Tree 為準。"""
+    )
+    memory_updates: list[MemoryItem] = Field(
+        ...,
+        description=MEMORY_UPDATES_DESCRIPTION + """
+                    請特別注意「操作後畫面」：如果這一步操作後才出現使用者要的資訊
+                    （例如點進「關於手機」後才顯示 Android 版本），一定要記下來，
+                    因為這可能是任務的最後一步，之後不會再有機會讀取這個畫面。"""
     )
 class FormatOutput_error_reason(BaseModel):
     """LLM分析填入：失敗原因、下一輪之提示"""
@@ -213,4 +256,18 @@ class FormatOutput_replan(BaseModel):
                     如果沒有這種「進度超前」的情況（大部分正常失敗都屬於這類），
                     此欄位請填 null，並依照 action 欄位（replace / insert_before /
                     insert_after / skip）的方式正常處理即可。"""
+    )
+
+class FormatOutput_final_answer(BaseModel):
+    """任務結束時，產生要顯示給使用者看的結果文字"""
+    final_answer: str = Field(
+        ...,
+        description="""要顯示在 APP 任務結束畫面上給使用者看的結果說明，使用繁體中文，簡潔清楚。
+                    - 查詢類任務（例如查看 Android 版本、查看訊息內容）：直接回答使用者問的資訊，
+                      例如「您的手機 Android 版本為 15。」
+                    - 操作類任務（例如新增行程、點餐）：說明完成了什麼，並列出關鍵資訊，
+                      例如「已在日曆新增『與 Shanx Liu 聚餐』：12/15 18:00，地點：台北鼎泰豐101店。」
+                    - 任務失敗或未完成：說明做到哪裡、哪些資訊已取得但未完成。
+                    只能使用【任務記憶】與步驟清單裡實際有的資訊，不要編造。
+                    若沒有任何值得告訴使用者的資訊，回傳空字串。"""
     )
